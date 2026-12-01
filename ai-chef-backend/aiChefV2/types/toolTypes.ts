@@ -31,10 +31,14 @@ export interface ToolDefinition {
 }
 
 /** Result produced by a backend tool and returned to the chat flow. */
+export type ToolRetrievalStatus = "complete" | "partial" | "unavailable";
+
 export interface ToolExecutionResult<TStructuredData = unknown> {
   toolName: string;
   success: boolean;
   content: string;
   error?: string;
   structuredData?: TStructuredData;
+  /** Internal status for retrieval tools; does not change the public API shape. */
+  retrievalStatus?: ToolRetrievalStatus;
 }

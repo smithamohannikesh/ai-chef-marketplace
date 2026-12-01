@@ -4,7 +4,6 @@ import {
   getAiChefV2RequestId,
   isAiChefV2Development,
   logAiChefV2Event,
-  redactDiagnosticValue,
   withAiChefV2RequestContext,
 } from "../diagnosticLogger";
 import { executeSearchFoodsTool, searchFoodsTool } from "../tools/foodSearchTool";
@@ -24,10 +23,18 @@ const SYSTEM_INSTRUCTION = [
   "You are the AI Chef Marketplace assistant.",
   "Use searchFoods results as the only source for marketplace food facts.",
   "Never invent or infer food names, prices, ingredients, chef details, descriptions, or availability.",
+  "Treat the food records returned by searchFoods as the complete and exclusive list of marketplace foods available for this response.",
+"Never mention, recommend, or list food names that are not present in the returned food records.",
+"If searchFoods returns only one food record, discuss only that food record.",
+"If searchFoods returns no food records, do not suggest alternative food names.",
+  "Do not claim a food is vegetarian or otherwise diet-certified unless the tool context marks that classification as explicit text.",
+  "If the tool context marks a dietary match as text_supported_unverified, describe the recorded food text and clearly say its dietary status is not verified.",
+  "If a tool result has retrievalStatus partial, explain that retrieval was incomplete and do not imply that all matching foods were found.",
   "If a successful search returns no food records, clearly say that no matching records were found.",
   "If a search fails, clearly say the search could not be completed and do not claim any results.",
   "For any message that names a food or asks to find, search, recommend, compare, or check marketplace food availability, call searchFoods before answering.",
-  "Pass the food name or requested food keywords as foodName. Omit limit; the backend uses a safe default of 10.",
+ "Pass all important search terms from the user's original request as foodName, including food categories, ingredients, and other requested conditions.",
+"Do not omit any requested category or ingredient when calling searchFoods. For example, for 'Find seafood dishes with garlic', pass 'seafood garlic', not just 'garlic'.",
   "Keep marketplace facts grounded in the records returned by the tool.",
 ].join(" ");
 
@@ -145,17 +152,22 @@ function isToolCallLookingJson(content: string): boolean {
 }
 
 function developmentPromptDiagnostic(messages: ChatMessage[]): unknown[] {
-  return messages.map((message) => {
-    if (message.role === "tool") {
-      return {
-        role: message.role,
-        tool_name: message.tool_name,
-        contentLength: message.content.length,
-        content: "[REDACTED_TOOL_RESULT]",
-      };
-    }
-    return redactDiagnosticValue(message);
-  });
+  return messages.map((message) => ({
+    role: message.role,
+    contentLength: message.content.length,
+    content:
+      message.role === "tool" ? "[REDACTED_TOOL_RESULT]" : "[REDACTED]",
+    ...(message.role === "tool" ? { tool_name: message.tool_name } : {}),
+    ...(message.role === "assistant" && message.tool_calls
+      ? {
+          toolNames: message.tool_calls.map((toolCall) =>
+            toolCall.function.name === searchFoodsTool.function.name
+              ? searchFoodsTool.function.name
+              : "unknown"
+          ),
+        }
+      : {}),
+  }));
 }
 
 async function requestOllama(
@@ -253,9 +265,6 @@ async function requestOllama(
       typeof rawContent === "string" && rawContent.trim().length > 0,
     contentLength: typeof rawContent === "string" ? rawContent.length : null,
     finishReason: typeof finishReason === "string" ? finishReason : null,
-    ...(isAiChefV2Development()
-      ? { diagnosticRawResponse: redactDiagnosticValue(payload) }
-      : {}),
   });
 
   try {
@@ -422,13 +431,6 @@ async function runAiToolCallingConversationInContext(
         hasOrdinaryText: assistantMessage.content.trim().length > 0,
         responseLength: assistantMessage.content.length,
         suspiciousToolCallJson: isToolCallLookingJson(assistantMessage.content),
-        ...(isAiChefV2Development()
-          ? {
-              diagnosticFinalResponse: redactDiagnosticValue(
-                assistantMessage.content
-              ),
-            }
-          : {}),
       });
       return {
         answer: assistantMessage.content,
@@ -477,9 +479,6 @@ async function runAiToolCallingConversationInContext(
         tool: executeTool ? toolName : "unknown",
         registered: Boolean(executeTool),
         round: toolCallRounds,
-        ...(executeTool && isAiChefV2Development()
-          ? { diagnosticArguments: redactDiagnosticValue(toolCall.function.arguments) }
-          : {}),
       });
       if (!executeTool) {
         failedSearches += 1;
@@ -516,12 +515,13 @@ async function runAiToolCallingConversationInContext(
       logAiChefV2Event("tool_execution_result_received", {
         tool: "searchFoods",
         success: result.success,
+        retrievalStatus: result.retrievalStatus ?? "complete",
         resultCount: Array.isArray(result.structuredData)
           ? result.structuredData.length
           : null,
       });
 
-      if (!result.success) {
+      if (!result.success || result.retrievalStatus === "unavailable") {
         failedSearches += 1;
         logAiChefV2Event("tool_result_returned", {
           tool: "searchFoods",
@@ -578,6 +578,7 @@ async function runAiToolCallingConversationInContext(
       }
 
       if (toolName === searchFoodsTool.function.name) successfulSearches += 1;
+      if (result.retrievalStatus === "partial") failedSearches += 1;
 
       messages.push({
         role: "tool",
@@ -587,6 +588,7 @@ async function runAiToolCallingConversationInContext(
       logAiChefV2Event("tool_result_returned", {
         tool: "searchFoods",
         success: true,
+        retrievalStatus: result.retrievalStatus ?? "complete",
         resultCount: Array.isArray(result.structuredData)
           ? result.structuredData.length
           : 0,

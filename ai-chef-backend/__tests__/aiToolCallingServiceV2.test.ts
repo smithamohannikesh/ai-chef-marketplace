@@ -101,6 +101,12 @@ describe("AI Chef V2 tool-calling service", () => {
     expect(body.messages[0].role).toBe("system");
     expect(body.messages[0].content).toContain("Never invent or infer food names");
     expect(body.messages[0].content).toContain(
+      "Do not claim a food is vegetarian"
+    );
+    expect(body.messages[0].content).toContain(
+      "If a tool result has retrievalStatus partial"
+    );
+    expect(body.messages[0].content).toContain(
       "call searchFoods before answering"
     );
     expect(body.messages[1]).toEqual({ role: "user", content: "Hi" });
@@ -183,6 +189,61 @@ describe("AI Chef V2 tool-calling service", () => {
     }));
   });
 
+  test("redacts development search diagnostics while preserving tool context", async () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    const uniquePhrase = "indigo-meteor-dumpling-640283";
+    const verified = foodRecord(23, "Indigo Dumplings");
+
+    try {
+      process.env.NODE_ENV = "development";
+      fetchMock
+        .mockResolvedValueOnce(
+          ollamaResponse({
+            role: "assistant",
+            content: "",
+            tool_calls: [searchFoodsCall(uniquePhrase)],
+          })
+        )
+        .mockResolvedValueOnce(
+          ollamaResponse({
+            role: "assistant",
+            content: "I found verified dumplings.",
+          })
+        );
+      mockExecuteSearchFoodsTool.mockResolvedValueOnce(toolResult([verified]));
+
+      await runAiToolCallingConversation(uniquePhrase);
+
+      const logs = serializedLogs();
+      expect(logs).not.toContain(uniquePhrase);
+      expect(readLogs()).toContainEqual(expect.objectContaining({
+        event: "ollama_request_started",
+        diagnosticPrompt: expect.arrayContaining([
+          expect.objectContaining({
+            role: "user",
+            contentLength: uniquePhrase.length,
+            content: "[REDACTED]",
+          }),
+        ]),
+      }));
+      expect(readLogs()).toContainEqual(expect.objectContaining({
+        event: "tool_call_detected",
+        tool: "searchFoods",
+        registered: true,
+      }));
+
+      const secondRequest = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+      expect(secondRequest.messages.at(-1)).toEqual({
+        role: "tool",
+        tool_name: "searchFoods",
+        content: JSON.stringify({ foods: [verified] }),
+      });
+    } finally {
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalNodeEnv;
+    }
+  });
+
   test("treats a successful empty search as complete", async () => {
     fetchMock
       .mockResolvedValueOnce(
@@ -202,6 +263,61 @@ describe("AI Chef V2 tool-calling service", () => {
       responseSource: "ollama",
     });
     expect(mockExecuteSearchFoodsTool).toHaveBeenCalledTimes(1);
+  });
+
+  test("passes partial retrieval status to Ollama and preserves the public response shape", async () => {
+    const verified = foodRecord(26, "Kerala Appam with Vegetable Stew");
+    const partialToolContent = JSON.stringify({
+      foods: [verified],
+      retrievalStatus: "partial",
+      dietaryEvidence: [
+        { foodId: "26", status: "text_supported_unverified" },
+      ],
+    });
+    fetchMock
+      .mockResolvedValueOnce(
+        ollamaResponse({
+          role: "assistant",
+          content: "",
+          tool_calls: [searchFoodsCall("vegetarian rice and vegetable dishes")],
+        })
+      )
+      .mockResolvedValueOnce(
+        ollamaResponse({
+          role: "assistant",
+          content:
+            "The listing describes rice pancakes with vegetable stew; its dietary status is not verified. Retrieval was partial.",
+        })
+      );
+    mockExecuteSearchFoodsTool.mockResolvedValueOnce({
+      toolName: "searchFoods",
+      success: true,
+      retrievalStatus: "partial",
+      content: partialToolContent,
+      structuredData: [verified],
+    });
+
+    const result = await runAiToolCallingConversation("Find vegetarian rice dishes");
+
+    expect(result).toEqual({
+      answer:
+        "The listing describes rice pancakes with vegetable stew; its dietary status is not verified. Retrieval was partial.",
+      foodRecords: [verified],
+      searchStatus: "partial",
+      responseSource: "ollama",
+    });
+    expect(Object.keys(result).sort()).toEqual([
+      "answer",
+      "foodRecords",
+      "responseSource",
+      "searchStatus",
+    ]);
+    const secondRequest = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+    expect(secondRequest.messages.at(-1)).toEqual({
+      role: "tool",
+      tool_name: "searchFoods",
+      content: partialToolContent,
+    });
   });
 
   test("accumulates multiple successful searches and deduplicates by ID, keeping the first record", async () => {
